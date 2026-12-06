@@ -1,0 +1,64 @@
+name: CI/CD Pipeline Integration
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  deploy-and-test:
+    name: Build, deploy, and test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      TF_IN_AUTOMATION: "true"
+      TF_INPUT: "false"
+      DOCKER_HOST: unix:///var/run/docker.sock
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Terraform
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: "1.14.0"
+          terraform_wrapper: false
+
+      - name: Build custom Nginx image
+        run: docker build --tag cis4930-validation-web:1 .
+
+      - name: Initialize and validate Terraform
+        run: |
+          terraform init -lockfile=readonly -no-color
+          terraform fmt -check
+          terraform validate -no-color
+
+      - name: Deploy with Terraform
+        id: deploy
+        run: |
+          terraform plan -out=ci.tfplan -no-color
+          terraform apply -no-color ci.tfplan
+
+      - name: Verify Docker runtime and HTTP response
+        run: |
+          docker ps --filter network=cis4930-validation
+          docker network inspect cis4930-validation --format '{{range .Containers}}{{println .Name}}{{end}}'
+          docker inspect web --format '{{range .Mounts}}{{println .Type .Destination .RW}}{{end}}'
+          for attempt in {1..10}; do
+            if docker exec test-client wget -qO- -T 2 http://web/; then
+              break
+            fi
+            sleep 1
+          done
+          ./test.sh
+
+      - name: Verify no Terraform drift
+        run: terraform plan -detailed-exitcode -no-color
+
+      - name: Destroy runner infrastructure
+        if: ${{ always() && steps.deploy.outcome != 'skipped' }}
+        run: terraform destroy -auto-approve -no-color
